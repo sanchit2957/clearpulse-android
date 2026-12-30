@@ -2,7 +2,9 @@ name: Android build
 on:
   push:
     branches: [main]
+    paths-ignore: ['windows/**', '.github/workflows/windows.yml']
   pull_request:
+    paths-ignore: ['windows/**', '.github/workflows/windows.yml']
 permissions:
   contents: read
 jobs:
@@ -15,7 +17,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Install Android platform and build tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
       - name: Test cleanup rules
         run: bash test.sh
       - name: Compile and verify APK
