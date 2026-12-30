@@ -8,15 +8,40 @@ using Microsoft.Win32;
 namespace ClearPulse {
 internal static class PC {
     public static bool Windows { get { return Environment.OSVersion.Platform==PlatformID.Win32NT; } }
-    [StructLayout(LayoutKind.Sequential,Pack=1)] public struct Trash {public int Size; public long Bytes,Count;}
-    [DllImport("shell32.dll",CharSet=CharSet.Unicode)]static extern int SHQueryRecycleBin(string drive,ref Trash info);
+    public struct Trash {public long Bytes,Count;}
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode)]static extern int SHQueryRecycleBin(string drive,IntPtr info);
+    static bool ReadBin(string drive,out Trash result){
+        result=new Trash{Bytes=-1};
+        var buffer=Marshal.AllocHGlobal(24);
+        try{
+            foreach(int size in new[]{24,20}){
+                Marshal.Copy(new byte[24],0,buffer,24);
+                Marshal.WriteInt32(buffer,size);
+                int hr=SHQueryRecycleBin(drive,buffer);
+                if(hr!=0)continue;
+                long bytes=Marshal.ReadInt64(buffer,size-16),count=Marshal.ReadInt64(buffer,size-8);
+                if(bytes<0||count<0||count>Int32.MaxValue)continue;
+                result=new Trash{Bytes=bytes,Count=count};return true;
+            }
+            return false;
+        }finally{Marshal.FreeHGlobal(buffer);}
+    }
     [DllImport("shell32.dll",CharSet=CharSet.Unicode)]public static extern int SHEmptyRecycleBin(IntPtr owner,string drive,uint flags);
     [StructLayout(LayoutKind.Sequential)]struct Memory{public uint Length,Load;public ulong Total,Free,Page,AvailPage,Virtual,AvailVirtual,Extra;}
     [DllImport("kernel32.dll")]static extern bool GlobalMemoryStatusEx(ref Memory memory);
     public static Trash Bin(){
-        var t=new Trash{Size=Marshal.SizeOf(typeof(Trash))};
-        if(!Windows||SHQueryRecycleBin(null,ref t)!=0)t.Bytes=-1;
-        return t;
+        if(!Windows)return new Trash{Bytes=-1};
+        Trash t;
+        if(ReadBin(null,out t))return t;
+        try{
+            var sum=new Trash();int volumes=0;
+            foreach(var d in Drives()){
+                if(!ReadBin(d.Name,out t))return new Trash{Bytes=-1};
+                sum.Bytes+=t.Bytes;sum.Count+=t.Count;volumes++;
+            }
+            if(volumes>0)return sum;
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+        return new Trash{Bytes=-1};
     }
     public static string Ram(){
         var m=new Memory{Length=(uint)Marshal.SizeOf(typeof(Memory))};

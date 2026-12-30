@@ -43,7 +43,7 @@ class Checks {
             Check(stopped,"Cancel an active scan");
             if(PC.Windows){
                 Check(PC.Ram()!="Unavailable","Read Windows RAM");
-                Check(PC.Bin().Bytes>=0,"Read Windows Recycle Bin");
+                var bin=PC.Bin(); Console.WriteLine("Recycle Bin bytes = "+bin.Bytes); Check(bin.Bytes>=0,"Read Windows Recycle Bin");
             }
         }finally{Directory.Delete(temp,true);}
     }
