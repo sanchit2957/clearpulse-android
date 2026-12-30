@@ -1,5 +1,9 @@
 # ClearPulse
 
+**[Windows desktop edition](windows/README.md)** · [Download the 64-bit Windows app](windows/downloads/ClearPulse-Windows-x64.exe?raw=1)
+
+## Android edition
+
 **Free, offline device care for Android.** ClearPulse is an original native Android cleaner designed for transparent, user-controlled cleanup. No ads, subscriptions, trackers, internet permission, root, or remote services.
 
 ## Download

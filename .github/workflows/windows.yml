@@ -1,0 +1,30 @@
+name: Windows checks
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test file handling and compile the Windows edition
+        shell: powershell
+        run: .\windows\build.ps1
+      - name: Check the portable release starts
+        shell: powershell
+        run: |
+          $app = Start-Process -FilePath .\windows\downloads\ClearPulse-Windows-x64.exe -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle -notlike 'ClearPulse*') {throw 'Dashboard did not open'}
+            Write-Output $app.MainWindowTitle
+          } finally {
+            if (!$app.HasExited) { $app.CloseMainWindow() | Out-Null }
+          }
