@@ -26,6 +26,6 @@ if [[ ! -e "$KEYSTORE" ]]; then
 fi
 export SIGNING_STORE_PASSWORD="${SIGNING_STORE_PASSWORD:-android}"
 export SIGNING_KEY_PASSWORD="${SIGNING_KEY_PASSWORD:-$SIGNING_STORE_PASSWORD}"
-"$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD --out "$OUT/ClearPulse-v1.0.0.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --verbose --print-certs "$OUT/ClearPulse-v1.0.0.apk"
-echo "APK: $OUT/ClearPulse-v1.0.0.apk"
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD --out "$OUT/ClearPulse-v1.1.0.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --verbose --print-certs "$OUT/ClearPulse-v1.1.0.apk"
+echo "APK: $OUT/ClearPulse-v1.1.0.apk"

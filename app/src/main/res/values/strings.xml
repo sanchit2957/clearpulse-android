@@ -1,0 +1,3 @@
+<resources>
+    <string name="cache_access_description">Optional, on-demand app cache sweeps. Reads only Android Settings during a user-started session and activates only the exact Storage &amp; cache and Clear cache controls. Does not collect screen data or press Clear storage.</string>
+</resources>

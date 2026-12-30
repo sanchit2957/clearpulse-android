@@ -2,6 +2,7 @@ package in.clearpulse.cleaner;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
 import android.content.pm.ApplicationInfo;
@@ -31,6 +32,7 @@ import android.os.StatFs;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.Settings;
+import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -43,6 +45,8 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -53,15 +57,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
-    private static final int BG=Color.rgb(245,247,246), PAPER=Color.WHITE, INK=Color.rgb(19,37,32);
-    private static final int MUTED=Color.rgb(93,108,102), GREEN=Color.rgb(7,121,86), DEEP=Color.rgb(10,43,35);
-    private static final int MINT=Color.rgb(219,245,233), BORDER=Color.rgb(226,234,229), LIME=Color.rgb(105,235,176);
-    private static final int CACHE_REQUEST=401;
+    private static final int BG=Color.rgb(244,247,249), PAPER=Color.WHITE, INK=Color.rgb(20,34,48);
+    private static final int MUTED=Color.rgb(89,104,116), GREEN=Color.rgb(0,125,102), DEEP=Color.rgb(12,35,48);
+    private static final int MINT=Color.rgb(222,244,239), BORDER=Color.rgb(225,231,236), LIME=Color.rgb(96,230,194);
+    private static final int CACHE_REQUEST=401, TRASH_REQUEST=402;
+    private MediaTrash.Scan reviewedTrash;
+    private int trashOffset,trashBatch,trashApproved;
+    private long trashBefore;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private LinearLayout content;
     private TextView liveStatus;
-    private boolean busy=false, waitingForSystem=false, measuring=false;
+    private boolean busy=false, waitingForSystem=false, measuring=false, fullFlow=false;
     private SharedPreferences prefs;
     private Report pending, last;
     private Snapshot current=new Snapshot(0,0,-1);
@@ -92,6 +99,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if(SettingsCacheService.active()) SettingsCacheService.cancel();
         if(!busy) { current=readSnapshot(false); render(); refreshStats(); }
     }
     @Override protected void onDestroy() {
@@ -208,6 +216,216 @@ public final class MainActivity extends Activity {
             .show();
     }
 
+    private File[] sharedRoots(){
+        List<File> roots=new ArrayList<>();
+        roots.add(Environment.getExternalStorageDirectory());
+        try{
+            StorageManager storage=getSystemService(StorageManager.class);
+            if(storage!=null)for(StorageVolume v:storage.getStorageVolumes())
+                if(Environment.MEDIA_MOUNTED.equals(v.getState())&&v.getDirectory()!=null)roots.add(v.getDirectory());
+        }catch(RuntimeException ignored){}
+        return roots.toArray(new File[0]);
+    }
+    private AlertDialog loading(String title,String message){
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(title).setMessage(message).setCancelable(false).create();d.show();return d;
+    }
+    private boolean availableActivity(){return !isDestroyed()&&!isFinishing();}
+    private void deepScan(){ runDeepScan(false); }
+    private void sharedTrashScan(){ runDeepScan(true); }
+    private void runDeepScan(boolean trashOnly){
+        if(busy||SettingsCacheService.active())return;
+        if(!storageAllowed()){grantStorage();return;}
+        AlertDialog wait=loading("Deep storage scan","Inspecting shared storage, hidden cache folders and recycle bins…");
+        worker.execute(()->{
+            DeepScanner.Scan scan=DeepScanner.scan(sharedRoots(),System.currentTimeMillis());
+            runOnUiThread(()->{if(!availableActivity())return;wait.dismiss();showDeepReview(scan,trashOnly);});
+        });
+    }
+    private void showDeepReview(DeepScanner.Scan scan,boolean trashOnly){
+        List<DeepScanner.Kind> categories=new ArrayList<>();List<String> labels=new ArrayList<>();
+        for(DeepScanner.Kind kind:DeepScanner.Kind.values()){
+            if(trashOnly&&kind!=DeepScanner.Kind.TRASH)continue;
+            long count=scan.count(kind);if(count==0)continue;
+            categories.add(kind);String sample="";
+            for(DeepScanner.Candidate c:scan.candidates)if(c.kind==kind){sample=c.name();break;}
+            if(sample.length()>65)sample="…"+sample.substring(sample.length()-64);
+            labels.add(kind.title+" · "+count+" files · "+format(scan.bytes(kind))+"\nExample: "+sample);
+        }
+        if(categories.isEmpty()){
+            new AlertDialog.Builder(this).setTitle("Deep scan complete").setMessage("No matching reviewable files were found. "+scan.inspected+" entries inspected. Private app data and system-protected paths are not scanned.") .setPositiveButton(fullFlow?"Continue to recycle bins":"Done",(d,w)->afterDeep()).setOnCancelListener(d->fullFlow=false).show();return;
+        }
+        boolean[] checked=new boolean[categories.size()];
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Review deep cleanup")
+            .setMultiChoiceItems(labels.toArray(new CharSequence[0]),checked,(d,i,on)->checked[i]=on)
+            .setNegativeButton(fullFlow?"Skip this step":"Cancel",(d,w)->afterDeep()).setNeutralButton("Select all",null).setPositiveButton("Continue",null).create();
+        dialog.setOnCancelListener(d->fullFlow=false);
+        dialog.setOnShowListener(v->{
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(b->{
+                boolean all=true;for(boolean c:checked)if(!c){all=false;break;}
+                for(int i=0;i<checked.length;i++){checked[i]=!all;dialog.getListView().setItemChecked(i,!all);}
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setText(all?"Select all":"Deselect all");
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+                EnumSet<DeepScanner.Kind> selected=EnumSet.noneOf(DeepScanner.Kind.class);long n=0,size=0;
+                for(int i=0;i<checked.length;i++)if(checked[i]){DeepScanner.Kind k=categories.get(i);selected.add(k);n+=scan.count(k);size+=scan.bytes(k);}
+                if(selected.isEmpty()){Toast.makeText(this,"Select at least one category.",Toast.LENGTH_SHORT).show();return;}
+                dialog.dismiss();
+                String msg="Permanently delete the "+n+" reviewed files ("+format(size)+")? Items will not go to trash. Hidden files and old APKs may still be useful, and trash may include recoverable personal files. Only approve categories you want removed.";
+                if(scan.limited)msg+=" The scan reached a safety limit and may not include every candidate.";
+                StringBuilder preview=new StringBuilder(msg).append("\n\nSelected examples:\n");
+                int shown=0;for(DeepScanner.Candidate c:scan.candidates)if(selected.contains(c.kind)&&shown++<8)preview.append("• ").append(c.name()).append("\n");
+                new AlertDialog.Builder(this).setTitle("Confirm permanent deletion").setMessage(preview.toString()).setNegativeButton(fullFlow?"Skip this step":"Cancel",(d,w)->afterDeep())
+                    .setOnCancelListener(d->fullFlow=false).setPositiveButton("Delete permanently",(d,w)->performDeep(scan,selected)).show();
+            });
+        });dialog.show();
+    }
+    private void performDeep(DeepScanner.Scan scan,Set<DeepScanner.Kind> selected){
+        if(!storageAllowed())return;
+        AlertDialog wait=loading("Deep cleanup","Deleting reviewed files and measuring storage…");
+        worker.execute(()->{
+            Snapshot before=readSnapshot(false);DeepScanner.Result r=DeepScanner.delete(scan,selected,System.currentTimeMillis());Snapshot after=readSnapshot(false);
+            prefs.edit().putLong("deep.time",System.currentTimeMillis()).putLong("deep.bytes",r.bytes).putLong("deep.files",r.files)
+                .putLong("deep.failed",r.failed+r.changed).putLong("deep.delta",after.free-before.free).apply();
+            runOnUiThread(()->{
+                if(!availableActivity())return;wait.dismiss();current=after;render();refreshStats();
+                new AlertDialog.Builder(this).setTitle("Deep cleanup complete").setMessage(format(r.bytes)+" removed · "+r.files+" files\n"+signed(after.free-before.free)+" device free-space change\n"+(r.failed+r.changed)+" files could not be deleted or changed after review.").setPositiveButton(fullFlow?"Continue to recycle bins":"Done",(d,w)->afterDeep()).setOnCancelListener(d->fullFlow=false).show();
+            });
+        });
+    }
+    private void afterDeep(){if(fullFlow)reviewMediaTrash();}
+    private void afterTrash(){if(fullFlow){fullFlow=false;openCacheSweep();}}
+    private void recycleOptions(){
+        if(busy)return;
+        new AlertDialog.Builder(this).setTitle("Recycle bins").setItems(new String[]{"Android media recycle bin","Shared-storage recycle-bin folders"},(d,i)->{if(i==0)reviewMediaTrash();else sharedTrashScan();}).setNegativeButton("Cancel",null).show();
+    }
+    private void reviewMediaTrash(){
+        if(busy||SettingsCacheService.active())return;
+        if(!storageAllowed()){grantStorage();return;}
+        AlertDialog wait=loading("Checking Android recycle bin","Looking for media explicitly marked as trashed…");
+        worker.execute(()->{
+            MediaTrash.Scan scan=MediaTrash.scan(this);
+            runOnUiThread(()->{
+                if(!availableActivity())return;wait.dismiss();
+                if(scan.items.isEmpty()){new AlertDialog.Builder(this).setTitle("No accessible media trash").setMessage("No trashed media were returned by Android. Gallery, cloud, messaging, and other apps may maintain independent recycle bins."+(scan.errors>0?" Some media collections were unavailable.":"")).setPositiveButton(fullFlow?"Continue to app caches":"OK",(d,w)->afterTrash()).setOnCancelListener(d->fullFlow=false).show();return;}
+                StringBuilder message=new StringBuilder(scan.items.size()+" trashed media items · "+format(scan.bytes())+" estimated size.\n\n");
+                for(int i=0;i<Math.min(5,scan.items.size());i++)message.append("• ").append(scan.items.get(i).name==null?"Media item":scan.items.get(i).name).append("\n");
+                message.append("\nAndroid will ask for permission to permanently delete these items. They cannot be restored from trash afterward.");
+                if(scan.errors>0||scan.limited)message.append("\nSome collections or items may be inaccessible.");
+                new AlertDialog.Builder(this).setTitle("Empty Android recycle bin?").setMessage(message.toString())
+                    .setNegativeButton(fullFlow?"Skip this step":"Cancel",(d,w)->afterTrash()).setOnCancelListener(d->fullFlow=false).setPositiveButton("Review Android confirmation",(d,w)->startTrash(scan)).show();
+            });
+        });
+    }
+    private void startTrash(MediaTrash.Scan scan){
+        reviewedTrash=scan;trashOffset=0;trashApproved=0;trashBefore=readSnapshot(false).free;busy=true;render();nextTrash();
+    }
+    private void nextTrash(){
+        if(reviewedTrash==null){busy=false;render();return;}
+        if(trashOffset>=reviewedTrash.items.size()){finishTrash("Android confirmed all requested batches.");return;}
+        // Re-query each batch before deletion to avoid permanently deleting a file restored after the review.
+        int end=Math.min(trashOffset+400,reviewedTrash.items.size());
+        final int first=trashOffset,lastIndex=end;final MediaTrash.Scan snapshot=reviewedTrash;
+        worker.execute(()->{
+            MediaTrash.Scan currentTrash=MediaTrash.scan(this);Set<String> still=new HashSet<>();for(MediaTrash.Item i:currentTrash.items)still.add(i.key);
+            List<Uri> uris=new ArrayList<>();
+            for(int i=first;i<lastIndex;i++){MediaTrash.Item item=snapshot.items.get(i);if(still.contains(item.key))uris.add(item.uri);}
+            runOnUiThread(()->{
+                if(!availableActivity())return;
+                trashOffset=lastIndex;trashBatch=uris.size();
+                if(uris.isEmpty()){nextTrash();return;}
+                try{
+                    PendingIntent request=MediaStore.createDeleteRequest(getContentResolver(),uris);
+                    startIntentSenderForResult(request.getIntentSender(),TRASH_REQUEST,null,0,0,0);
+                }catch(Exception e){finishTrash("Android declined or could not open the delete confirmation.");}
+            });
+        });
+    }
+    private void onTrashResult(int result){
+        if(reviewedTrash==null){busy=false;render();return;}
+        if(result==RESULT_OK){trashApproved+=trashBatch;nextTrash();}else finishTrash("Cancelled; remaining items were not requested.");
+    }
+    private void finishTrash(String status){
+        final MediaTrash.Scan old=reviewedTrash;final int approved=trashApproved;final long before=trashBefore;
+        if(old==null){busy=false;render();return;}
+        worker.execute(()->{
+            MediaTrash.Scan remaining=MediaTrash.scan(this);Snapshot after=readSnapshot(false);
+            Set<String> keys=new HashSet<>();for(MediaTrash.Item i:remaining.items)keys.add(i.key);
+            long missing=0,bytes=0;
+            if(remaining.errors==0&&!remaining.limited)for(MediaTrash.Item i:old.items)if(!keys.contains(i.key)){missing++;bytes+=Math.max(0,i.bytes);}
+            final long absent=missing,estimated=bytes;
+            prefs.edit().putLong("trash.time",System.currentTimeMillis()).putInt("trash.approved",approved)
+                .putLong("trash.absent",absent).putLong("trash.estimate",estimated).putLong("trash.delta",after.free-before)
+                .putBoolean("trash.verified",remaining.errors==0&&!remaining.limited).putString("trash.status",status).apply();
+            runOnUiThread(()->{
+                if(!availableActivity())return;reviewedTrash=null;busy=false;current=after;render();refreshStats();
+                new AlertDialog.Builder(this).setTitle("Recycle bin cleanup").setMessage(status+"\n"+approved+" items in approved delete requests.\n"+signed(after.free-before)+" device free-space change."+(remaining.errors==0&&!remaining.limited?"\n"+absent+" previously trashed items no longer listed by Android.":"\nA complete trash rescan was unavailable.")).setPositiveButton(fullFlow?"Continue to app caches":"Done",(d,w)->afterTrash()).setOnCancelListener(d->fullFlow=false).show();
+            });
+        });
+    }
+    private void openCacheSweep(){
+        if(busy)return;
+        if(SettingsCacheService.active()){SettingsCacheService.cancel();render();return;}
+        if(!SettingsCacheService.available()){
+            new AlertDialog.Builder(this).setTitle("Optional accessibility access")
+                .setMessage("ClearPulse can open Android Settings and press the exact Clear cache button for each app you select. The service is limited to Android Settings, does not record screen contents, and never presses Clear storage. Android may restrict this permission for sideloaded apps. Enable the service only if you trust this open-source build.")
+                .setNegativeButton("Cancel",null).setPositiveButton("Accessibility settings",(d,w)->launchSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))).show();return;
+        }
+        AlertDialog wait=loading("Preparing cache sweep","Discovering installed apps and available cache estimates…");
+        worker.execute(()->{
+            List<SettingsCacheService.Target> targets=new ArrayList<>();PackageManager pm=getPackageManager();
+            StorageStatsManager sizes=getSystemService(StorageStatsManager.class);
+            try{
+                for(ApplicationInfo info:pm.getInstalledApplications(0)){
+                    String pkg=info.packageName;
+                    if(!info.enabled||pkg.equals(getPackageName())||pkg.equals("android")||pkg.equals("com.android.settings")||pkg.equals("com.android.systemui"))continue;
+                    String label=String.valueOf(info.loadLabel(pm));if(label.trim().isEmpty())continue;
+                    boolean system=(info.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;long cache=-1;
+                    if(usageAllowed()&&sizes!=null)try{cache=sizes.queryStatsForPackage(StorageManager.UUID_DEFAULT,pkg,Process.myUserHandle()).getCacheBytes();}catch(Exception ignored){}
+                    targets.add(new SettingsCacheService.Target(pkg,label,system,cache));
+                }
+            }catch(RuntimeException ignored){}
+            targets.sort(Comparator.comparing((SettingsCacheService.Target a)->a.system).thenComparing(Comparator.comparingLong((SettingsCacheService.Target a)->a.cache).reversed()).thenComparing(a->a.label,String.CASE_INSENSITIVE_ORDER));
+            runOnUiThread(()->{if(!availableActivity())return;wait.dismiss();reviewSweep(targets);});
+        });
+    }
+    private void reviewSweep(List<SettingsCacheService.Target> targets){
+        if(targets.isEmpty()){Toast.makeText(this,"No eligible installed apps found.",Toast.LENGTH_LONG).show();return;}
+        CharSequence[] labels=new CharSequence[targets.size()];boolean[] checked=new boolean[targets.size()];
+        for(int i=0;i<targets.size();i++){
+            SettingsCacheService.Target a=targets.get(i);checked[i]=!a.system;
+            labels[i]=a.label+(a.system?" · system":"")+"\n"+(a.cache>=0?format(a.cache)+" estimated cache":a.pkg);
+        }
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Select apps for cache sweep")
+            .setMultiChoiceItems(labels,checked,(d,i,on)->checked[i]=on).setNegativeButton("Cancel",null)
+            .setNeutralButton("Select all",null).setPositiveButton("Start sweep",null).create();
+        dialog.setOnShowListener(v->{
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(b->{
+                boolean all=true;for(boolean check:checked)if(!check){all=false;break;}
+                for(int i=0;i<checked.length;i++){checked[i]=!all;dialog.getListView().setItemChecked(i,!all);}
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setText(all?"Select all":"Deselect all");
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+                List<SettingsCacheService.Target> chosen=new ArrayList<>();
+                for(int i=0;i<checked.length;i++)if(checked[i])chosen.add(targets.get(i));
+                if(chosen.isEmpty()){Toast.makeText(this,"Select at least one app.",Toast.LENGTH_SHORT).show();return;}
+                dialog.dismiss();
+                new AlertDialog.Builder(this).setTitle("Start cache sweep?")
+                    .setMessage("ClearPulse will open the storage screen for "+chosen.size()+" selected apps and use only the English Clear cache control. Keep the screen unlocked. To stop, leave Android Settings and return to ClearPulse. Unsupported screens will be skipped. Caches may rebuild later.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Start",(d,w)->{
+                        if(!SettingsCacheService.start(chosen))Toast.makeText(this,"Enable the ClearPulse accessibility service first.",Toast.LENGTH_LONG).show();
+                        else render();
+                    }).show();
+            });
+        });dialog.show();
+    }
+
+    private void beginQuick(){fullFlow=false;begin();}
+    private void beginFull(){
+        if(busy)return;
+        if(!storageAllowed()){grantStorage();return;}
+        new AlertDialog.Builder(this).setTitle("Full cleanup").setMessage("Run quick junk removal, review deep files and shared recycle bins, review Android media trash, then optionally sweep selected app caches. You can skip each review or cancel Android confirmations. Your ordinary files and app data are not automatically deleted.")
+            .setNegativeButton("Cancel",null).setPositiveButton("Start full cleanup",(d,w)->{fullFlow=true;begin();}).show();
+    }
     private void begin(){
         if(busy) return;
         if(!storageAllowed()){grantStorage();return;}
@@ -255,6 +473,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==TRASH_REQUEST){onTrashResult(result);return;}
         if(request!=CACHE_REQUEST) return;
         waitingForSystem=false;
         finishCleanup(result==RESULT_OK ? "Android reported cache cleanup complete." :
@@ -278,6 +497,7 @@ public final class MainActivity extends Activity {
                     current=end;last=r;pending=null;busy=false;waitingForSystem=false;measuring=false;
                     writeReport("last.",last);clearReport("pending.");
                     render();
+                    if(fullFlow)handler.postDelayed(this::deepScan,250);
                 });
             });
         },650);
@@ -353,13 +573,13 @@ public final class MainActivity extends Activity {
         });
         setContentView(scroll);
         LinearLayout brand=row();
-        TextView logo=text("✦",26,LIME,true);logo.setGravity(Gravity.CENTER);logo.setBackground(shape(DEEP,13,false));
+        android.widget.ImageView logo=new android.widget.ImageView(this);logo.setImageResource(R.drawable.ic_launcher);logo.setBackground(shape(DEEP,14,false));logo.setClipToOutline(true);logo.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);logo.setContentDescription("ClearPulse logo");
         brand.addView(logo,new LinearLayout.LayoutParams(dp(48),dp(48)));
         LinearLayout words=column();words.setPadding(dp(13),0,0,0);
-        add(words,text("ClearPulse",25,INK,true));gap(words,4);add(words,text("Storage cleaner",13,MUTED,false));
+        add(words,text("ClearPulse",25,INK,true));gap(words,4);add(words,text("Device care",13,MUTED,false));
         brand.addView(words,new LinearLayout.LayoutParams(0,-2,1));add(content,brand);gap(content,20);
 
-        LinearLayout hero=card(DEEP,false);
+        LinearLayout hero=card(DEEP,false); GradientDrawable gradient=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xFF102C40,0xFF0B504D});gradient.setCornerRadius(dp(28));hero.setBackground(gradient);
         add(hero,text("DEVICE STORAGE",12,LIME,true));gap(hero,12);
         LinearLayout storageRow=row();LinearLayout main=column();
         add(main,text(format(current.free),34,Color.WHITE,true));gap(main,6);
@@ -379,22 +599,30 @@ public final class MainActivity extends Activity {
             LinearLayout working=card(PAPER,true);add(working,text("Cleaning your phone",21,INK,true));gap(working,10);
             ProgressBar progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setIndeterminate(true);
             progress.setIndeterminateTintList(ColorStateList.valueOf(GREEN));add(working,progress);gap(working,12);
-            liveStatus=text(waitingForSystem?"Confirm cache clearing in Android's dialog.":"Scanning safe junk files…",14,MUTED,false);
+            liveStatus=text(reviewedTrash!=null?"Review Android’s permanent-delete confirmation.":waitingForSystem?"Confirm cache clearing in Android's dialog.":"Scanning safe junk files…",14,MUTED,false);
             add(working,liveStatus);
             if(waitingForSystem){gap(working,10);add(working,button("Finish without confirmation",false,()->finishCleanup("System cache cleanup status not confirmed.")));}
             add(content,working);
         }else{
             liveStatus=null;
             LinearLayout action=card(PAPER,true);
-            add(action,text(storageAllowed()?"Ready to clean":"Set up storage access",21,INK,true));gap(action,7);
-            add(action,text(storageAllowed()?"Permanently removes recognized junk and asks Android to clear supported app caches.":"Allow access to shared storage so ClearPulse can identify disposable files. Your personal files stay protected by the cleanup rules.",14,MUTED,false));
+            add(action,text(storageAllowed()?"Clean your device":"Set up storage access",21,INK,true));gap(action,7);
+            add(action,text(storageAllowed()?"Choose a complete guided cleanup or remove recognized junk quickly.":"Allow access to shared storage so ClearPulse can identify disposable files. Your personal files stay protected by the cleanup rules.",14,MUTED,false));
             gap(action,15);
-            add(action,button(storageAllowed()?"Clean now":"Allow all files access",true,this::begin));
+            add(action,button(storageAllowed()?"Start full cleanup":"Allow all files access",true,this::beginFull));
+            if(storageAllowed()){gap(action,9);add(action,button("Quick clean",false,this::beginQuick));}
             if(!storageAllowed()){gap(action,9);add(action,text("Enable “Allow access to manage all files” in Settings, then return.",12,MUTED,false));}
             add(content,action);
         }
         gap(content,16);
 
+        if(!busy){
+            add(content,text("Advanced cleanup",20,INK,true));gap(content,11);
+            add(content,toolCard("scan","Deep file scan","Hidden cache folders, old installers, logs and incomplete downloads.",this::deepScan));gap(content,10);
+            add(content,toolCard("trash","Empty recycle bins","Android media trash and shared-storage bins.",this::recycleOptions));gap(content,10);
+            add(content,toolCard("cache",SettingsCacheService.active()?"Stop cache sweep":"App cache sweep",SettingsCacheService.active()?"Stop the active Settings session.":"Clear individual app caches with optional guided Settings automation.",this::openCacheSweep));gap(content,10);
+            add(content,toolCard("apps","Unused apps","Review apps with no recent recorded use.",this::reviewUnused));gap(content,17);
+        }
         if(last!=null){
             LinearLayout report=card(PAPER,true);
             add(report,text("Last cleanup",21,INK,true));gap(report,12);
@@ -417,21 +645,66 @@ public final class MainActivity extends Activity {
             add(content,report);gap(content,16);
         }
 
+        if(prefs.contains("deep.time")||prefs.contains("trash.time")||prefs.contains("sweep.time")){
+            LinearLayout advanced=card(PAPER,true);add(advanced,text("Advanced cleanup results",19,INK,true));gap(advanced,8);
+            if(prefs.contains("deep.time")){
+                metric(advanced,"Deep files deleted",Long.toString(prefs.getLong("deep.files",0)));
+                metric(advanced,"Deep junk removed",format(prefs.getLong("deep.bytes",0)));
+                metric(advanced,"Device storage change",signed(prefs.getLong("deep.delta",0)));line(advanced);
+            }
+            if(prefs.contains("trash.time")){
+                metric(advanced,"Trash delete requests approved",Integer.toString(prefs.getInt("trash.approved",0)));
+                if(prefs.getBoolean("trash.verified",false))metric(advanced,"No longer listed as trashed",Long.toString(prefs.getLong("trash.absent",0)));
+                metric(advanced,"Device storage change",signed(prefs.getLong("trash.delta",0)));line(advanced);
+            }
+            if(prefs.contains("sweep.time")){
+                metric(advanced,"Cache clear actions accepted",Integer.toString(prefs.getInt("sweep.accepted",0)));
+                metric(advanced,"Clear cache disabled after action",Integer.toString(prefs.getInt("sweep.confirmed",0)));
+                metric(advanced,"Already disabled",Integer.toString(prefs.getInt("sweep.empty",0)));
+                metric(advanced,"Unsupported/skipped",Integer.toString(prefs.getInt("sweep.skipped",0)));
+                long a=prefs.getLong("sweep.before",-1),b=prefs.getLong("sweep.after",-1);
+                if(a>=0&&b>=0)metric(advanced,"Device storage change",signed(b-a));
+                add(advanced,text(prefs.getString("sweep.status","Sweep ended"),12,MUTED,false));
+            }
+            add(content,advanced);gap(content,16);
+        }
         LinearLayout permissions=card(PAPER,true);add(permissions,text("Permissions",19,INK,true));gap(permissions,8);
         metric(permissions,"Shared file access",storageAllowed()?"Granted":"Required");line(permissions);
-        metric(permissions,"Cache size insights",usageAllowed()?"Granted":"Optional");
+        metric(permissions,"Cache size insights",usageAllowed()?"Granted":"Optional");line(permissions);metric(permissions,"Settings cache helper",SettingsCacheService.available()?"Enabled":"Optional");
         if(!usageAllowed()&&!busy){gap(permissions,8);add(permissions,button("Enable cache insights",false,this::grantInsights));gap(permissions,7);
             add(permissions,text("Optional usage access only estimates cache sizes; no app activity history is collected.",12,MUTED,false));}
         add(content,permissions);gap(content,16);
 
         if(!busy){
-            add(content,button("Find unused apps",false,this::reviewUnused));gap(content,8);
             add(content,button("Review storage in Android",false,()->launchSettings(new Intent(StorageManager.ACTION_MANAGE_STORAGE))));gap(content,8);
             add(content,button("Manage individual app caches",false,()->launchSettings(new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS))));gap(content,18);
         }
         add(content,text("Protected by design",16,INK,true));gap(content,7);
-        add(content,text("No ads, internet access, root or background RAM killing. Deletes recognized junk directly, not to trash. Ordinary photos, documents, downloads, and game saves are not targeted. Android may require individual app cache clearing.",13,MUTED,false));gap(content,8);
-        TextView footer=text("ClearPulse 1.0.0 · Free and open source",12,MUTED,false);footer.setGravity(Gravity.CENTER);add(content,footer);
+        add(content,text("Offline by design. Quick cleanup preserves personal data; deep cleanup requires review. Accessibility is limited to Android Settings during a user-started session. Private app files and cloud recycle bins remain protected.",13,MUTED,false));gap(content,8);
+        TextView footer=text("ClearPulse 1.1.0 · Free and open source",12,MUTED,false);footer.setGravity(Gravity.CENTER);add(content,footer);
+    }
+
+    private LinearLayout toolCard(String icon,String title,String subtitle,Runnable action){
+        LinearLayout shell=row();shell.setPadding(dp(15),dp(15),dp(15),dp(15));shell.setBackground(new RippleDrawable(ColorStateList.valueOf(0x16007D66),shape(PAPER,20,true),null));
+        ToolIcon glyph=new ToolIcon(icon);glyph.setBackground(shape(MINT,15,false));shell.addView(glyph,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        LinearLayout words=column();words.setPadding(dp(14),0,dp(10),0);add(words,text(title,16,INK,true));gap(words,5);add(words,text(subtitle,13,MUTED,false));
+        shell.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+        TextView arrow=text("›",27,GREEN,false);arrow.setGravity(Gravity.CENTER);shell.addView(arrow,new LinearLayout.LayoutParams(dp(22),-2));
+        shell.setFocusable(true);shell.setClickable(true);shell.setContentDescription(title+". "+subtitle);shell.setOnClickListener(v->action.run());
+        return shell;
+    }
+    private final class ToolIcon extends View{
+        private final String name;private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+        ToolIcon(String n){super(MainActivity.this);name=n;}
+        @Override protected void onDraw(Canvas c){
+            super.onDraw(c);c.save();c.translate(getWidth()/2f,getHeight()/2f);float scale=dp(1);c.scale(scale,scale);
+            p.setColor(GREEN);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.8f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
+            if(name.equals("scan")){c.drawCircle(-2,-2,7,p);c.drawLine(3,3,10,10,p);c.drawLine(-5,-2,1,-2,p);c.drawLine(-2,-5,-2,1,p);}
+            else if(name.equals("trash")){c.drawLine(-10,-7,10,-7,p);c.drawLine(-4,-10,4,-10,p);c.drawRoundRect(-7,-7,7,10,2,2,p);c.drawLine(-3,-3,-3,6,p);c.drawLine(3,-3,3,6,p);}
+            else if(name.equals("cache")){c.drawArc(-10,-10,10,10,-150,245,false,p);c.drawLine(10,-1,10,-7,p);c.drawLine(10,-1,4,-2,p);c.drawLine(-3,3,1,-4,p);c.drawLine(1,-4,2,2,p);c.drawLine(2,2,6,1,p);}
+            else{for(int y=-9;y<=3;y+=12)for(int x=-9;x<=3;x+=12)c.drawRoundRect(x,y,x+7,y+7,1.5f,1.5f,p);}
+            c.restore();
+        }
     }
 
     private final class Ring extends View{

@@ -23,4 +23,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ClearPulse-development-apk
-          path: out/ClearPulse-v1.0.0.apk
+          path: out/ClearPulse-v1.1.0.apk
